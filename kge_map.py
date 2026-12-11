@@ -28,6 +28,7 @@ USAGE
     python kge_map.py --vpu <VPU> --mode statistic      metrics only, no verdicts
     python kge_map.py --vpu <VPU> --bias-correct        adds the volume decision
     python kge_map.py --vpu <VPU> --group-by "Basin,Regulated"
+    python kge_map.py --vpu <VPU> --gauge-db river-gauges.duckdb
 
     Scoring a different retrospective, e.g. the RFS v3 sample in a private
     bucket, over the years the two have in common:
@@ -88,6 +89,9 @@ USAGE
                   <data-dir>/routing/gauge_data/ exists. S3 is opt-in: pass s3
                   here or an --aws-profile. Resolved before anything else, so a
                   wrong path or a missing credential fails immediately.
+    --gauge-db    A DuckDB gauge database to read instead of the CSVs and the
+                  catalog. Gauges, their reaches and their series all come from
+                  it; see INPUTS REQUIRED.
     --aws-profile Named AWS profile for the gauge bucket. Omit to use the
                   standard credential chain -- default profile, environment
                   variables, instance role -- which is what lets this run
@@ -118,7 +122,14 @@ INPUTS REQUIRED
                     grouping. The bucket is authoritative for reach matching
                     either way; see KNOWN_ISSUES section S for why the xlsx's
                     extra 840 matches are duplicates rather than a gap.
-  Network table     Fetched from S3 at run time. The v2-model-table Supplies stream order and
+  Gauge DuckDB      Optional, with --gauge-db: one file standing in for both the
+                    CSVs and the catalog. Gauges come from its `locations`
+                    table -- river_status 'assigned' only, and only those with
+                    discharge -- each on the reach its own final_river_id names.
+                    Series come from `measurements`. It carries no Koppen group,
+                    so that grouping is empty, as on S3. The
+                    river-gauges-rebuilt file needs duckdb >= 2.0 to open.
+  Network table    Fetched from S3 at run time. The v2-model-table Supplies stream order and
                     drainage area.
   Model discharge   Normally the daily zarr, fetched from S3 at run time --
                     nothing to prepare. To score a different model instead, pass
@@ -332,9 +343,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing as mp
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -426,6 +439,11 @@ GAUGE_DATE_TAG = "20251008"
 # minute at this width. Matches the width download_observed_data.py uses.
 GAUGE_WORKERS = 12
 
+# Processes that score gauges. The per-gauge arithmetic is CPU-bound Python,
+# which threads cannot spread across cores. Measured on 1,000 VPU 714 gauges:
+# 50.8s in one process, 8.3s in 8, 6.3s in 16, with identical results.
+SCORE_WORKERS = min(16, os.cpu_count() or 1)
+
 ZARR_URL = "http://geoglows-v2.s3-us-west-2.amazonaws.com/retrospective/daily.zarr"
 # Credentials for the store above. Empty for the public v2 zarr, which is plain
 # anonymous HTTP. An s3:// URL given with --model-zarr fills this from
@@ -487,6 +505,23 @@ def zarr_river_ids(z) -> np.ndarray:
         if name in z:
             return np.asarray(z[name][:])
     raise KeyError(f"no reach-id array in this zarr; found {list(z.array_keys())}")
+
+
+def q_is_river_first(Q) -> bool:
+    """True when Q is laid out (river, time) rather than (time, river).
+
+    v2 is (time, river_id), declared in the format-2 `_ARRAY_DIMENSIONS` attr.
+    The public v3 store is (riverId, time), declared in format-3
+    `dimension_names`. Read from the array itself, never assumed: indexing one
+    layout as the other fails at the first gauge.
+    """
+    dims = getattr(getattr(Q, "metadata", None), "dimension_names", None)
+    if not dims:
+        dims = dict(Q.attrs).get("_ARRAY_DIMENSIONS")
+    if not dims:
+        raise ValueError(f"Q {Q.shape} declares no dimension names, so its "
+                         "layout cannot be told apart")
+    return str(dims[0]).lower() != "time"
 
 # Fetch window for the model array -- and the evaluation window too, unless
 # --warmup-years trims the front of it. None means "everything the model covers",
@@ -641,13 +676,17 @@ def _station_id(v) -> str:
 # Gauge source -- where the catalog and the observed CSVs are read from
 # --------------------------------------------------------------------------- #
 #
-# Two backends, one shape. Both answer the same two questions and nothing else
+# Three backends, one shape. Each answers the same questions and nothing else
 # downstream knows which one it is talking to:
 #
 #     catalog()      every catalogued gauge, as a DataFrame
 #     resolve(g)     given the gauges for one VPU, attach a `loc` column saying
 #                    where each one's CSV is, and DROP the ones that have none
 #     open(loc)      that CSV, as a file object
+#
+# The DuckDB backend has no file per gauge, so its `loc` is a row key and it
+# answers frame(loc) -- the series as a DataFrame -- in place of open(loc).
+# load_gauge_series() uses frame() whenever a source has one.
 #
 # Splitting resolve() from catalog() is what keeps the S3 backend affordable.
 # The catalog is global (~37,500 gauges) but the measurement listings are
@@ -933,11 +972,130 @@ class S3GaugeSource:
         return self.fs.open(loc)
 
 
+# Which DuckDB locations are scored, by river_status. The file's metadata lists
+# four: assigned | review | unassigned | duplicate.
+DUCKDB_RIVER_STATUS = ("assigned",)
+
+
+class DuckDBGaugeSource:
+    """Gauges, their reaches and their series, all from one DuckDB file.
+
+    Stands in for the CSV directory AND the catalog. The gauge list is the
+    `locations` table joined to `providers`; each gauge's reach is its own
+    `final_river_id` (a v2 reach id); its series is its rows in `measurements`.
+    Only locations whose river_status is in DUCKDB_RIVER_STATUS and that carry
+    discharge are read.
+
+    `loc` is the gauge's `gid`. `fname` keeps the {ISO_A3}_{provider}_{station}.csv
+    spelling of the other backends, with the provider's own country prefix taken
+    off ("USA-USGS" -> "USGS"), because it is the gauge's identity in the metrics
+    parquet and both front ends look gauges up by it. ISO_A3 is the provider's
+    `country`, which is MULTI for the multi-country providers (GRDC, AFR-ADHI,
+    MEKONG-MRC).
+    """
+
+    kind = "duckdb"
+
+    def __init__(self, path: str):
+        if not os.path.isfile(path):
+            raise SystemExit(f"cannot find the gauge database: {path}")
+        try:
+            import duckdb
+        except ImportError:
+            raise SystemExit(
+                "reading a gauge DuckDB needs the duckdb package, which is not "
+                "installed:\n  conda env update -f environment.yml")
+        self.path = path
+        try:
+            self.con = duckdb.connect(path, read_only=True)
+        except Exception as e:                                  # noqa: BLE001
+            raise SystemExit(f"cannot open {path} with duckdb "
+                             f"{duckdb.__version__}:\n  {str(e).strip()}")
+        have = {t for (t,) in self.con.sql(
+            "select table_name from duckdb_tables()").fetchall()}
+        missing = {"locations", "providers", "measurements", "metadata"} - have
+        if missing:
+            raise SystemExit(f"{path} has no {', '.join(sorted(missing))} "
+                             "table; expected the river-gauges database layout")
+        self.created = dict(self.con.sql(
+            "select key, value from metadata").fetchall()).get("created")
+        # A DuckDB connection is not shared across threads; each reader thread
+        # gets its own cursor on it, made on first use.
+        self._local = threading.local()
+
+        locs = self.con.sql("""
+            select l.gid, l.gauge_id, l.final_river_id, l.latitude, l.longitude,
+                   l.river_name, l.river_status, l.n_discharge,
+                   p.country as ISO_A3, p.provider
+            from locations l join providers p using (provider_id)
+        """).df()
+        locs["provider"] = [p[len(c) + 1:] if p.startswith(c + "-") else p
+                            for p, c in zip(locs["provider"], locs["ISO_A3"])]
+        locs["fname"] = (locs["ISO_A3"] + "_" + locs["provider"] + "_"
+                         + locs["gauge_id"] + ".csv")
+        has_q = locs["n_discharge"].fillna(0) > 0
+        dup = locs.loc[has_q, "fname"]
+        dup = dup[dup.duplicated(keep=False)]
+        if len(dup):
+            raise SystemExit(f"{len(dup)} gauges with discharge in {path} share "
+                             f"an fname, so it cannot identify them: "
+                             f"{sorted(set(dup))[:5]}")
+        self._locs = locs
+        self._gid = dict(zip(locs.loc[has_q, "fname"], locs.loc[has_q, "gid"]))
+
+    def __reduce__(self):
+        # The connection and its cursors cannot cross into a worker process, so
+        # a worker receives the path and opens the file itself.
+        return (DuckDBGaugeSource, (self.path,))
+
+    def describe(self) -> str:
+        return f"duckdb:{os.path.abspath(self.path)} (created {self.created})"
+
+    def catalog(self) -> pd.DataFrame:
+        locs = self._locs
+        keep = locs["river_status"].isin(DUCKDB_RIVER_STATUS)
+        others = locs.loc[~keep, "river_status"].value_counts(dropna=False)
+        print(f"      {int(keep.sum())} of {len(locs)} locations are "
+              f"{' / '.join(DUCKDB_RIVER_STATUS)}; not read: "
+              + ", ".join(f"{n} {s}" for s, n in others.items()))
+        cat = locs[keep]
+        has_q = cat["n_discharge"].fillna(0) > 0
+        print(f"      {int((~has_q).sum())} without discharge dropped from the "
+              f"catalog")
+        return cat[has_q].copy()
+
+    def resolve(self, g: pd.DataFrame) -> pd.DataFrame:
+        # catalog() has already dropped every gauge with no discharge, so there
+        # is nothing left here to drop.
+        g = g.copy()
+        g["loc"] = g["gid"].astype("int64")
+        return g
+
+    def locate(self, fname: str) -> int | None:
+        return self._gid.get(fname)
+
+    def frame(self, loc) -> pd.DataFrame:
+        """One gauge's discharge rows, as datetime,discharge.
+
+        Days carrying only a water level are left out, as they are absent from
+        a discharge CSV. `time` is unix seconds UTC.
+        """
+        cur = getattr(self._local, "cur", None)
+        if cur is None:
+            cur = self._local.cur = self.con.cursor()
+        d = cur.execute("select time, discharge from measurements "
+                        "where gid = ? and discharge is not null order by time",
+                        [int(loc)]).df()
+        d["datetime"] = pd.to_datetime(d.pop("time"), unit="s")
+        return d
+
+
 def gauge_source(data_dir: str | None, kind: str | None = None,
                  profile: str | None = None,
                  date_tag: str = GAUGE_DATE_TAG,
                  gauge_dir: str | None = None,
-                 catalog: str | None = None):
+                 catalog: str | None = None,
+                 gauge_db: str | None = None):
     """Pick a gauge backend. LOCAL IS THE DEFAULT; S3 is never reached by accident.
 
     A local copy is preferred: it is faster (14.8 ms a gauge against 20.4 ms at
@@ -955,7 +1113,16 @@ def gauge_source(data_dir: str | None, kind: str | None = None,
     --gauge-dir and --catalog say they are; --data-dir only fills those two in
     when they were not given, using the layout download_observed_data.py happens
     to produce. An S3 run reads none of them.
+
+    --gauge-db names a DuckDB file holding gauges and series together. Given, it
+    is the source, and neither the CSV inputs nor S3 are read.
     """
+    if gauge_db:
+        if kind:
+            raise SystemExit(f"--gauge-db and --gauge-source {kind} name two "
+                             "different gauge sources; pass one.")
+        return DuckDBGaugeSource(gauge_db)
+
     d = data_dir if data_dir not in (None, DATA_DIR) else (
         data_dir if "GEOGLOWS_EVAL_DATA" in os.environ else None)
     gd, cat = local_paths(d or DATA_DIR, gauge_dir, catalog)
@@ -1034,29 +1201,35 @@ def add_gauge_source_args(ap: argparse.ArgumentParser) -> None:
                          "environment variables, instance role).")
     ap.add_argument("--gauge-date-tag", default=GAUGE_DATE_TAG,
                     help=f"gauge snapshot to read from S3. Default {GAUGE_DATE_TAG}.")
+    ap.add_argument("--gauge-db", default=None,
+                    help="a DuckDB gauge database to read instead of the CSVs "
+                         "and the catalog: gauges, their reaches and their "
+                         "series all come from it.")
 
 
 def source_from_args(args):
     return gauge_source(args.data_dir, args.gauge_source, args.aws_profile,
-                        args.gauge_date_tag, args.gauge_dir, args.catalog)
+                        args.gauge_date_tag, args.gauge_dir, args.catalog,
+                        args.gauge_db)
 
 
 def note_unused_data_dir(args, source) -> None:
     """Say so when --data-dir was passed but cannot affect this run.
 
-    An S3 source reads nothing local, so --data-dir cannot affect the run while
-    still looking like it might. Called from every script, since this is now
-    true of all three.
+    An S3 or DuckDB source reads none of the local CSV inputs, so --data-dir
+    cannot affect the run while still looking like it might. Called from every
+    script, since this is now true of all three.
     """
-    if source.kind != "s3":
+    if source.kind == "local":
         return
     given = [f"--{n.replace('_','-')}" for n, v in
              (("gauge_dir", args.gauge_dir), ("catalog", args.catalog),
               ("data_dir", args.data_dir if args.data_dir != DATA_DIR else None))
              if v]
     if given:
+        where = "S3" if source.kind == "s3" else "a DuckDB file"
         print(f"note: {', '.join(given)} {'is' if len(given)==1 else 'are'} not "
-              f"used when reading gauges from S3.\n"
+              f"used when reading gauges from {where}.\n"
               f"      They apply to --gauge-source local.")
 
 
@@ -1116,7 +1289,7 @@ def build_gauge_table(vpu: int, source, groups: list[str] | None = None
     # local run and an S3 one from here on.
     before = len(g)
     g = source.resolve(g)
-    print(f"      {len(g)} of {before} have a CSV available")
+    print(f"      {len(g)} of {before} have a series available")
 
     # Only columns that compute_metrics() carries into the metric rows. Anything
     # kept here but not listed in that st.update() call is silently dropped
@@ -1265,12 +1438,16 @@ def fetch_model_q(
 
     out = np.full((len(times), len(col_idx)), np.nan, dtype="float32")
     Q = z["Q"]
+    river_first = q_is_river_first(Q)
     done = [0]
 
     def read_chunk(item):
         chunk, targets = item
         lo = chunk * CHUNK_WIDTH
-        block = Q[t_lo:t_hi, lo:lo + CHUNK_WIDTH]
+        if river_first:
+            block = Q[lo:lo + CHUNK_WIDTH, t_lo:t_hi].T
+        else:
+            block = Q[t_lo:t_hi, lo:lo + CHUNK_WIDTH]
         for j in targets:
             out[:, j] = block[:, int(col_idx[j]) - lo]
         done[0] += 1
@@ -1431,17 +1608,21 @@ def load_gauge_series(loc: str, source=None) -> pd.Series | None:
     against S3 -- two round trips per gauge, ~2,600 gauges a VPU. The columns are
     checked on the frame that was already read instead.
 
-    `source` supplies the opener; without one `loc` is treated as a local path,
-    which is what lets callers that have not been given a source still work.
-    A None `loc` means the source could not place this gauge at all, which is
-    the same outcome as an unreadable file and is reported the same way.
+    `source` supplies the opener, or for the DuckDB backend the frame itself;
+    without one `loc` is treated as a local path, which is what lets callers
+    that have not been given a source still work. A None `loc` means the source
+    could not place this gauge at all, which is the same outcome as an
+    unreadable file and is reported the same way.
     """
     if loc is None:
         return None
-    opener = source.open if source is not None else (lambda p: open(p, "rb"))
     try:
-        with opener(loc) as fh:
-            d = pd.read_csv(fh)
+        if hasattr(source, "frame"):
+            d = source.frame(loc)
+        else:
+            opener = source.open if source is not None else (lambda p: open(p, "rb"))
+            with opener(loc) as fh:
+                d = pd.read_csv(fh)
         if "discharge" not in d.columns or "datetime" not in d.columns:
             return None
         d = d[["datetime", "discharge"]]
@@ -2435,6 +2616,126 @@ def fetch_corrections(river_ids, model: pd.DataFrame) -> dict:
     return out
 
 
+def score_gauge(row: dict, sim_values, corr, source, index: pd.DatetimeIndex,
+                min_days: int, mode: str) -> tuple[str, dict | None]:
+    """Score one gauge: ("ok", its metric row) or (why it was skipped, None).
+
+    `row` is the gauge's row of the gauge table. `sim_values` is its reach's
+    column of the model array, aligned to `index`, or None when the reach is
+    absent from the array. `corr` is its reach's bias-corrected series, or None.
+    The skip reasons are "stage", "empty", "short" and "sparse".
+    """
+    obs = load_gauge_series(row["loc"], source)
+    if obs is None:
+        return "stage", None
+    if sim_values is None:
+        return "empty", None
+
+    sim = pd.Series(sim_values, index=index, name=row["final_river_id"])
+    both = pd.concat([sim.rename("sim"), obs.rename("obs")], axis=1,
+                     join="inner").dropna()
+    if len(both) < min_days:
+        return "short", None
+
+    st = {"n_pairs": len(both)}
+    if mode in ("statistic", "both"):
+        st.update(pair_stats(both["sim"].to_numpy("float64"),
+                             both["obs"].to_numpy("float64")))
+        st.update(skill_scores(both))
+        # Thresholds from each series' whole record in the window; the
+        # contingency counts below still use the paired days only.
+        # sim is already indexed on the model's index; only obs needs clipping to it.
+        st.update(contingency_stats(both, sim.dropna(),
+                                    obs.reindex(index).dropna()))
+        st.update(monthly_stats(both))
+    if mode in ("decision", "both"):
+        st.update(hydrosos_stats(both))
+        st.update(trend_stats(both))
+        # PAIRED-DAY thresholds. Deliberately NOT the whole-record fit
+        # contingency_stats uses: the model has no gaps, so its whole
+        # record spans every year in the window while the paired set
+        # spans only years the gauge reported -- fitting on the whole
+        # record puts the model's threshold on years this comparison
+        # never scores. Measured on VPU 714, that moves the model's
+        # 2-year level at 44% of gauges (p05 0.83, p95 1.18 against the
+        # paired fit) while leaving the gauge's untouched at 100%.
+        #
+        # This also matches decision 1, which takes the model/gauge
+        # overlap as its reference window for the same reason.
+        #
+        # The cost: t2 here no longer equals the published GEOGLOWS
+        # return period, which is what KNOWN_ISSUES P wanted. That is
+        # the right trade for a DECISION -- the question is whether the
+        # two series agree on the days being compared, not whether the
+        # threshold matches what RFS prints. contingency_stats keeps the
+        # whole-record fit and is unchanged.
+        st.update(flood_stats(
+            both,
+            return_level(both["obs"], FLOOD_RP),
+            return_level(both["sim"], FLOOD_RP)))
+        # Volume is the one decision scored on the CORRECTED series;
+        # the raw model is 66% unsatisfactory on these bands.
+        if corr is not None:
+            st.update(volume_stats(corr, sim, obs))
+        # A gauge answering neither decision is dropped only when the
+        # decisions are all that is being written. Under "both" it is
+        # kept -- it still has statistics -- and filtered out when the
+        # decision table is split off. The two decisions ask different
+        # things of the record, so a gauge can answer one and not the
+        # other, and dropping it for failing either would silently
+        # shrink the other's map.
+        if (mode == "decision" and "hs_verdict" not in st
+                and "tr_verdict" not in st and "fl_verdict" not in st):
+            return "sparse", None
+    # Every gauge attribute that reaches the parquet is listed here. A
+    # column kept by build_gauge_table() but missing from this call is
+    # silently dropped, so the two lists have to be changed together.
+    for _k in row:
+        if re.fullmatch(r"g\d+", _k):
+            st[_k] = row[_k]
+    st.update(final_river_id=row["final_river_id"], gauge_id=row["gauge_id"],
+              fname=row["fname"], latitude=row["latitude"],
+              longitude=row["longitude"], strmOrder=row["strmOrder"],
+              USContArea=row["USContArea"], ISO_A3=row["ISO_A3"],
+              river_name=row.get("river_name"),
+              first_day=both.index.min(), last_day=both.index.max())
+    return "ok", st
+
+
+# Set once in each scoring worker by _score_init(), read by _score_task().
+_SCORE: dict = {}
+
+
+def _daily_run(ix: pd.DatetimeIndex) -> tuple | None:
+    """`ix` as (first day, length, name, freq) if it is an unbroken daily run.
+
+    None otherwise -- a gap, a tz-aware index, or an empty one -- and the caller
+    sends the index whole. _daily_index() rebuilds it with the same values,
+    resolution, name and freq.
+    """
+    if len(ix) == 0 or ix.tz is not None:
+        return None
+    vals = ix.to_numpy()
+    if not (np.diff(vals) == np.timedelta64(1, "D")).all():
+        return None
+    return vals[0], len(ix), ix.name, ix.freqstr
+
+
+def _daily_index(first, n, name, freq) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(first + np.arange(n) * np.timedelta64(1, "D"),
+                            name=name, freq=freq)
+
+
+def _score_init(source, index, min_days, mode) -> None:
+    if isinstance(index, tuple):
+        index = _daily_index(*index)
+    _SCORE.update(source=source, index=index, min_days=min_days, mode=mode)
+
+
+def _score_task(task) -> tuple[str, dict | None]:
+    return score_gauge(*task, **_SCORE)
+
+
 def compute_metrics(gauges: pd.DataFrame, model: pd.DataFrame,
                     min_years: float, source=None,
                     mode: str = "statistic",
@@ -2443,110 +2744,48 @@ def compute_metrics(gauges: pd.DataFrame, model: pd.DataFrame,
     # The threshold counts PAIRED DAYS, not elapsed years: a gauge reporting
     # sparsely for thirty years can still fail it. Print the day count so the
     # filter cannot be misread as a span. See KNOWN_ISSUES section Q.
-    group_keys = [c for c in gauges.columns if re.fullmatch(r"g\d+", c)]
     min_days = int(round(min_years * 365.25))
+    n_workers = max(1, min(SCORE_WORKERS, len(gauges)))
     print(f"[3/5] pairing {len(gauges)} gauges "
-          f"(minimum {min_days:,} paired days = {min_years}y)")
+          f"(minimum {min_days:,} paired days = {min_years}y) "
+          f"on {n_workers} processes")
 
-    # Reads run ahead of the arithmetic on a pool, because against S3 each one
-    # is ~0.2s of latency and there are thousands. executor.map keeps them in
-    # input order and streams rather than materialising every series at once, so
-    # the loop below, the progress counter and the skip tallies are unchanged --
-    # and a local run, where reads are already instant, is unaffected.
-    pool = ThreadPoolExecutor(max_workers=GAUGE_WORKERS)
-    try:
-        series = pool.map(load_gauge_series, gauges["loc"],
-                          [source] * len(gauges))
-
-        rows, n_stage, n_short, n_empty, n_sparse = [], 0, 0, 0, 0
-        for i, (g, obs) in enumerate(
-                zip(gauges.itertuples(index=False), series), start=1):
+    # Each gauge is scored in a worker process, which reads its own series and
+    # is sent its reach's model column and correction. `source` is pickled to
+    # every worker once, so each backend has to survive a pickle.
+    #
+    # "spawn", not fork: the parent holds live threads -- DuckDB's among them --
+    # that a forked child would inherit mid-state. imap returns results in input
+    # order, so the rows, the progress counter and the skip tallies are what a
+    # single loop over the gauges would produce.
+    #
+    # The model's date index goes to each worker as its first day and length
+    # when it is a plain daily run, and is rebuilt there. Sent whole, the
+    # 31,701-day index made starting 16 workers take 12.5s against 1.3s, which
+    # left a 119-gauge VPU slower than scoring it in one process.
+    rows_in = [r._asdict() for r in gauges.itertuples(index=False)]
+    index_arg = _daily_run(model.index) or model.index
+    tasks = ((r,
+              model[r["final_river_id"]].to_numpy()
+              if r["final_river_id"] in model.columns else None,
+              corrections.get(int(r["final_river_id"]))
+              if corrections is not None else None)
+             for r in rows_in)
+    skipped = {"stage": 0, "short": 0, "empty": 0, "sparse": 0}
+    rows = []
+    with mp.get_context("spawn").Pool(
+            n_workers, initializer=_score_init,
+            initargs=(source, index_arg, min_days, mode)) as pool:
+        for i, (status, st) in enumerate(
+                pool.imap(_score_task, tasks, chunksize=8), start=1):
             if i % 500 == 0:
                 print(f"      {i}/{len(gauges)}")
-
-            if obs is None:
-                n_stage += 1
-                continue
-            if g.final_river_id not in model.columns:
-                n_empty += 1
-                continue
-
-            sim = model[g.final_river_id]
-            both = pd.concat([sim.rename("sim"), obs.rename("obs")], axis=1,
-                             join="inner").dropna()
-            if len(both) < min_days:
-                n_short += 1
-                continue
-
-            st = {"n_pairs": len(both)}
-            if mode in ("statistic", "both"):
-                st.update(pair_stats(both["sim"].to_numpy("float64"),
-                                     both["obs"].to_numpy("float64")))
-                st.update(skill_scores(both))
-                # Thresholds from each series' whole record in the window; the
-                # contingency counts below still use the paired days only.
-                # sim is already indexed on model.index; only obs needs clipping to it.
-                st.update(contingency_stats(both, sim.dropna(),
-                                            obs.reindex(model.index).dropna()))
-                st.update(monthly_stats(both))
-            if mode in ("decision", "both"):
-                st.update(hydrosos_stats(both))
-                st.update(trend_stats(both))
-                # PAIRED-DAY thresholds. Deliberately NOT the whole-record fit
-                # contingency_stats uses: the model has no gaps, so its whole
-                # record spans every year in the window while the paired set
-                # spans only years the gauge reported -- fitting on the whole
-                # record puts the model's threshold on years this comparison
-                # never scores. Measured on VPU 714, that moves the model's
-                # 2-year level at 44% of gauges (p05 0.83, p95 1.18 against the
-                # paired fit) while leaving the gauge's untouched at 100%.
-                #
-                # This also matches decision 1, which takes the model/gauge
-                # overlap as its reference window for the same reason.
-                #
-                # The cost: t2 here no longer equals the published GEOGLOWS
-                # return period, which is what KNOWN_ISSUES P wanted. That is
-                # the right trade for a DECISION -- the question is whether the
-                # two series agree on the days being compared, not whether the
-                # threshold matches what RFS prints. contingency_stats keeps the
-                # whole-record fit and is unchanged.
-                st.update(flood_stats(
-                    both,
-                    return_level(both["obs"], FLOOD_RP),
-                    return_level(both["sim"], FLOOD_RP)))
-                # Volume is the one decision scored on the CORRECTED series;
-                # the raw model is 66% unsatisfactory on these bands.
-                if corrections is not None:
-                    cs = corrections.get(int(g.final_river_id))
-                    if cs is not None:
-                        st.update(volume_stats(cs, sim, obs))
-                # A gauge answering neither decision is dropped only when the
-                # decisions are all that is being written. Under "both" it is
-                # kept -- it still has statistics -- and filtered out when the
-                # decision table is split off. The two decisions ask different
-                # things of the record, so a gauge can answer one and not the
-                # other, and dropping it for failing either would silently
-                # shrink the other's map.
-                if (mode == "decision" and "hs_verdict" not in st
-                        and "tr_verdict" not in st and "fl_verdict" not in st):
-                    n_sparse += 1
-                    continue
-            # Every gauge attribute that reaches the parquet is listed here. A
-            # column kept by build_gauge_table() but missing from this call is
-            # silently dropped, so the two lists have to be changed together.
-            for _k in group_keys:
-                st[_k] = getattr(g, _k, None)
-            st.update(final_river_id=g.final_river_id, gauge_id=g.gauge_id,
-                      fname=g.fname, latitude=g.latitude, longitude=g.longitude,
-                      strmOrder=g.strmOrder, USContArea=g.USContArea,
-                      ISO_A3=g.ISO_A3,
-                      river_name=getattr(g, "river_name", None),
-                      first_day=both.index.min(), last_day=both.index.max())
-            rows.append(st)
-    finally:
-        # A SystemExit or Ctrl-C mid-loop otherwise waits on the pool's queued
-        # reads before the message appears.
-        pool.shutdown(wait=False, cancel_futures=True)
+            if status == "ok":
+                rows.append(st)
+            else:
+                skipped[status] += 1
+    n_stage, n_short = skipped["stage"], skipped["short"]
+    n_empty, n_sparse = skipped["empty"], skipped["sparse"]
 
     print(f"      kept {len(rows)}  |  skipped: {n_stage} stage-only, "
           f"{n_short} under {min_days:,} paired days, {n_empty} absent from the "
@@ -2993,7 +3232,8 @@ def main() -> None:
                 # Which observations were scored. A local directory carries no
                 # version of its own, so without this the same command can
                 # produce different numbers from a re-downloaded copy with
-                # nothing saying so; for S3 the snapshot tag pins it exactly.
+                # nothing saying so; for S3 the snapshot tag pins it exactly,
+                # and for a DuckDB file the build time in its metadata.
                 "groups": groups_meta,
                 "gauge_source": source.kind,
                 "gauge_source_detail": source.describe(),

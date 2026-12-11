@@ -45,6 +45,8 @@ credentials
 *.xls
 *.nc
 *.gpkg
+*.duckdb
+*.duckdb.wal
 *_explorer.html
 routing/
 

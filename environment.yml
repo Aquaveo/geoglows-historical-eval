@@ -25,7 +25,9 @@ dependencies:
 
   # core
   - numpy>=1.26
-  - pandas>=2.2
+  # <3.1: pandas 3.1 changed groupby().mean(), which moves HydroSOS categories
+  # at 130 VPU 714 gauges. See KNOWN_ISSUES section Y.
+  - pandas>=2.2,<3.1
   - scipy>=1.11
 
   # zarr access over plain HTTP.
@@ -62,6 +64,13 @@ dependencies:
   # file formats
   - pyarrow>=15     # parquet (metrics table, GEOGLOWS model table)
   - openpyxl        # pd.read_excel for master_catalog_with_metadata.xlsx
+
+  # --gauge-db, a DuckDB gauge database. From pip, not conda-forge: the
+  # river-gauges-rebuilt file is DuckDB storage version 69, which duckdb 1.5.6
+  # -- the newest on conda-forge -- refuses to open. 2.0.0 opens it.
+  - pip
+  - pip:
+      - duckdb>=2.0
 
   # plotting / mapping
   - matplotlib-base>=3.8
