@@ -705,6 +705,109 @@ name.
 
 ---
 
+## U. Two runs over one window share one model cache, and serve.py does not check which
+
+The cache is `cache/model_q_vpu<VPU>_<start>_<end>.npz` -- keyed on VPU and window, not on the
+source. Found 2026-10-06 scoring RFS v3 (CloudFront store) and GEOGLOWS v2 both over
+1995-01-01..2024-12-31: the v2 run rewrote the file the v3 run had just written.
+
+`kge_map.py` is safe -- it checks the source stamp and re-reads. `serve.py`
+(`load_model_array`) is not: it opens the file by name and never reads the stamp. So
+`serve.py --metrics outputs_v3_retro/...` currently draws **v2 hydrographs beside v3 metrics**,
+with nothing on screen saying so. `compare.py` is unaffected (it reads only the parquets).
+
+Not fixed. Options: put the source in the cache filename, or have serve.py refuse a stamp that
+does not match the run it is serving.
+
+
+---
+
+## V. A `--gauge-db` run and a CSV run differ in three ways at once
+
+Measured 2026-10-26, VPU 714, `river-gauges-rebuilt-through-2026-10-23.duckdb` (river_status
+`assigned`, with discharge) against the CSV baseline in `outputs/vpu714_metrics.parquet`:
+
+- **Gauge set.** 7,391 DuckDB gauges on 6,790 reaches go into pairing (6,222 scored) against 2,626
+  in the CSV baseline. 2,553 of the 2,626 baseline gauges are in the DuckDB gauge table.
+- **Reach.** Of 2,579 baseline gauges found in the DuckDB by provider + station id, 598 have a
+  different `final_river_id` there.
+- **Observed values.** Of the 2,553 shared gauges, 633 have identical series. 1,556 differ on at
+  least one shared day (237,774 of 50,947,903 shared days); on a sample of 1,188 differing days
+  the median relative difference is 4.3%, p95 57%. The DuckDB carries 3,199,690 days the CSVs
+  lack, and the CSVs 377,961 days the DuckDB lacks.
+
+`compare.py` pairs two runs on `final_river_id`, so a DuckDB-vs-CSV comparison mixes all three.
+USGS ids also differ in spelling: zero-padded in the DuckDB (`06630000`), unpadded in the CSV
+names (`6630000`).
+
+
+---
+
+## W. DuckDB gauges with no coordinates reach the page as `null`
+
+Found 2026-10-26. Four `assigned` DuckDB gauges with discharge have no latitude/longitude, all
+`DEU-SH`: 114031, 114295, 114332, 114460. Three are scored in VPU 211 (`kge_2012` 0.49, 0.20,
+0.08). None of the CSV-based outputs (VPUs 122, 208, 209, 501, 609, 712, 714) has a gauge
+without coordinates.
+
+What happens to them, measured on VPU 211:
+- The metrics parquet holds NaN for `latitude`/`longitude`. The run, the PNG map and
+  `framing_bbox` complete (the bbox comes from quantiles, which skip NaN).
+- `serve.py` sends them as `null` (`r3` maps NaN to None), so the JSON stays valid, and their
+  hydrographs are served.
+- In `webapp/explorer.html` (read from the code, not tried in a browser): `px(null)` is 0, so each
+  is drawn at 0°, 0°, outside the frame; `framing_bbox` does not count them as outside, because
+  NaN comparisons are false; and selecting one would throw at `g.lat.toFixed(3)` (line 1497).
+
+Not fixed. Options: drop gauges without coordinates in `DuckDBGaugeSource.catalog()`, or have the
+page skip drawing a gauge with a `null` position and print "no coordinates" in its panel.
+
+
+---
+
+## X. `pd.read_parquet` scripts sometimes abort on exit in the geoglows-eval env
+
+Found 2026-10-26. A script that only calls `pd.read_parquet` on `outputs/vpu714_metrics.parquet`
+aborted at interpreter exit 12 times in 20 ("terminate called without an active exception", exit
+134), after printing all its output. `pyarrow.parquet.read_table(...).to_pandas()` did 0 in 20;
+`import pyarrow._s3fs` and `pyarrow.fs.initialize_s3()` each 0 in 20. The DuckDB library is not
+loaded in the aborting process. pandas 3.0.6, pyarrow 25.0.0.
+
+None of the eight `kge_map.py` runs made that day exited non-zero. Cause not established.
+
+
+---
+
+## Y. pandas 3.1 moves HydroSOS categories, so pandas is pinned below 3.1
+
+Measured 2026-10-26, VPU 714, 1940-01-01..2026-09-15, `--mode both`, CSV gauges. The same code
+was run on Python 3.12 / pandas 3.0.6 (the geoglows-eval env) and on a Python 3.14.10 env built
+from this `environment.yml`, which resolved pandas 3.1.0 and numpy 2.5.4:
+
+- **Unchanged:** the statistics table (all 283 columns bit-identical), the PNG, the static page
+  and every `serve.py` response compared.
+- **Decision table:** flood and trend identical. The HydroSOS columns differ at 130 of 2,543
+  gauges; each 2x2 count moves by at most 2. `hs_verdict` changes at one gauge, USGS 7199000,
+  from 0 to 1.
+- **The cause is pandas:** Python 3.14 with pandas 3.0.6 is bit-identical to 3.12 in both tables,
+  with numpy 2.5.3 and with 2.5.4.
+
+What changed: `groupby().mean()` on float32 input returns float32 in pandas 3.0.6 and a
+full-precision float64 in 3.1.0. The model series is float32, so its monthly means move by up to
+~1e-7 relative. On float64 input (the gauge series) the last bit also differs between the two
+(~1e-16). `hydrosos_categories` assigns a category with `<=` against interpolated percentile
+edges, so a monthly mean sitting on an edge crosses it. At USGS 7199000 the month that flips is an
+observed one, so computing the model's monthly means in float64 would not on its own have kept that
+verdict.
+
+`environment.yml` now pins `pandas>=2.2,<3.1` so existing outputs reproduce. pandas 2.x was not
+compared. river-route requires `pandas>=3.0.6,<4`, so this comes back if `kge_map.py` moves there.
+
+Not fixed: how a month that lands on a category edge should be categorised is undecided.
+
+
+---
+
 ## T. Suggestion, NOT implemented: a two-run comparison page
 
 Right now comparing two runs means two servers on two ports and two browser tabs, with the run
