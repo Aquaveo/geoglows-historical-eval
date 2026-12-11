@@ -57,3 +57,6 @@ routing/
 
 # Comparison pages are generated output, like everything in outputs*/.
 *_compare.html
+
+# Claude Code local state: settings and worktrees, not project content.
+.claude/
