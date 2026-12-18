@@ -45,6 +45,8 @@ credentials
 *.xls
 *.nc
 *.gpkg
+*.duckdb
+*.duckdb.wal
 *_explorer.html
 routing/
 
@@ -52,3 +54,9 @@ routing/
 # placeholder and no observations. Everything else matching *_explorer.html is a
 # build artefact.
 !webapp/explorer.html
+
+# Comparison pages are generated output, like everything in outputs*/.
+*_compare.html
+
+# Claude Code local state: settings and worktrees, not project content.
+.claude/
